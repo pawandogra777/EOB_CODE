@@ -1,0 +1,698 @@
+# Use the following inside the jupyter terminal in sequence
+"""
+pip install uv
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+uv pip install "vllm==0.11.0" --torch-backend=auto
+vllm serve Qwen/Qwen3-VL-8B-Instruct-FP8
+"""
+uv pip install vllm --torch-backend=auto
+============================================
+!pip install pillow
+!pip install openpyxl
+!pip install pdf2image
+import sys
+sys.path.append("/usr/lib/python3/dist-packages")
+import base64, io, os, random, time, requests
+from PIL import Image
+import concurrent.futures
+=================================================
+import pandas as pd
+from PIL import Image
+import time
+import re
+import os
+import base64
+import requests
+from pdf2image import convert_from_path
+from io import BytesIO
+
+# ------------------ VLLM CONFIG ---------------------
+vllm_url = "http://localhost:8000/v1/chat/completions"
+model_name = "Qwen/Qwen3-VL-8B-Instruct-FP8"
+# ----------------------------------------------------
+
+# ------------------ USER PATHS ---------------------
+input_folder = r"/lambda/nfs/NDS2H100/EOB/new-chewck"
+output_folder = r"/lambda/nfs/NDS2H100/EOB/new-chewck"
+os.makedirs(output_folder, exist_ok=True)
+
+# ------------------ EXCEL FIELD CONFIG ---------------------
+field_excel_path = r"/lambda/nfs/NDS2H100/EOB/field_excel_33.xlsx"
+field_column_name = "FIELD_NAME"
+
+field_df = pd.read_excel(field_excel_path)
+PAGE_LEVEL_FIELDS = (
+    field_df[field_column_name]
+    .dropna()
+    .astype(str)
+    .str.strip()
+    .tolist()
+)
+PAGE_LEVEL_FIELDS_STR = ", ".join(PAGE_LEVEL_FIELDS)
+# -----------------------------------------------------------
+
+def is_separator_row(r):
+    return all((cell.strip().replace("-", "") == "") for cell in r)
+
+def extract_table_from_text(text):
+    if not text or not text.strip():
+        return pd.DataFrame()
+    # print("text",text)
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    rows = []
+
+    for ln in lines:
+        if "|" in ln:
+            parts = [x.strip() for x in ln.split("|")]
+        elif "," in ln:
+            parts = [x.strip() for x in ln.split(",")]
+        else:
+            parts = re.split(r"\s{2,}", ln)
+
+        if len(parts) > 1:
+            rows.append(parts)
+
+    if not rows:
+        return pd.DataFrame()
+
+    rows = [r for r in rows if not is_separator_row(r)]
+    print("rows",rows)
+    if not rows or len(rows[0]) == 0:
+        return pd.DataFrame()
+
+    header = rows[0]
+    max_len = len(header)
+
+    df_rows = []
+    for r in rows[1:]:
+        if len(r) < max_len:
+            r += [""] * (max_len - len(r))
+        elif len(r) > max_len:
+            r = r[:max_len]
+        df_rows.append(r)
+
+    return pd.DataFrame(df_rows, columns=header)
+
+
+def call_vllm(page, prompt):
+    img_bytes = page.convert("RGB")
+    buf = BytesIO()
+    img_bytes.save(buf, format="JPEG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode()
+
+    payload = {
+        "model": model_name,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                {"type": "text", "text": prompt}
+            ]
+        }],
+        "temperature": 0,
+        "max_tokens": 5000
+    }
+
+    r = requests.post(vllm_url, json=payload)
+    if r.status_code != 200:
+        return ""
+    return r.json()["choices"][0]["message"]["content"]
+
+def merge_page_fields(df_table, df_page):
+    if df_page.empty:
+        return df_table
+
+    for col in df_page.columns:
+        if col not in df_table.columns:
+            df_table[col] = df_page[col].iloc[0]
+
+    return df_table
+
+
+# ================== NEW: CHECK-ONLY PROMPT ==================
+CHECK_ONLY_PROMPT = """
+You are extracting CHECK payment details from an insurance EOB.
+
+TASK:
+Extract ONLY the following fields IF AND ONLY IF they appear TOGETHER
+in the SAME CHECK payment section on the page:
+- Check Date
+- Check Number
+- Check Amount
+
+PRIMARY RULE:
+- If an explicit Check Number is printed, extract it.
+
+FALLBACK RULE (STRICT):
+- If Check Number is NOT explicitly printed:
+  • Look for a MICR line associated with the CHECK.
+  • Extract ONLY the FIRST 7 DIGITS from the MICR line.
+  • Use those 7 digits as the Check Number.
+- If MICR line is NOT present or does not contain at least 7 digits,
+  output "" for Check Number.
+
+STRICT RULES:
+1. Extract values ONLY if Check Date, Check Number (or MICR fallback),
+   and Check Amount ALL belong to the SAME CHECK section.
+2. If ANY one of the three fields is missing or belongs to a different section,
+   output "" for ALL three fields.
+3. Do NOT extract EFT / ACH values.
+4. Do NOT guess, infer, calculate, or combine values.
+5. Copy values EXACTLY as written on the page.
+6. Check Date must be in MM/DD/YYYY or YYYY-MM-DD format.
+7. Check Number must be numeric only.
+8. Check Amount must be numeric only.
+9. MICR fallback is allowed ONLY when explicit Check Number is absent.
+
+OUTPUT FORMAT (MANDATORY — EXACT):
+
+- Output MUST be valid CSV.
+- Header MUST be EXACTLY:
+  Check Date,Check Number,Check Amount
+- Output MUST contain EXACTLY:
+  • ONE header row
+  • ONE value row
+
+EXAMPLE OUTPUT (CHECK NUMBER FOUND):
+Check Date,Check Number,Check Amount
+04/26/2024,5070817,42.24
+
+EXAMPLE OUTPUT (MICR FALLBACK USED):
+Check Date,Check Number,Check Amount
+04/26/2024,1234567,42.24
+
+EXAMPLE OUTPUT (CHECK SECTION NOT FOUND):
+Check Date,Check Number,Check Amount
+"","",""
+
+Return ONLY the CSV.
+No explanations.
+No extra text.
+"""
+
+# ================== 4th VLLM CALL: CLAIM-BASED DETAILS ==================
+CLAIM_BASED_PROMPT = """
+
+You are extracting CLAIM-LEVEL information from an insurance Explanation of Benefits (EOB) page.
+
+PRIMARY ANCHOR (MANDATORY):
+- Claim Number is the ONLY anchor.
+- Detect every Claim Number present on the page.
+- Treat each Claim Number as the center of a single claim block.
+
+CLAIM BLOCK DEFINITION:
+- A claim block includes text that appears:
+  • On the same line as the Claim Number
+  • Immediately above or below it
+  • In the same table header or grouped section
+  • In nearby labeled fields clearly associated with that Claim Number
+- Ignore any information that belongs to other claim numbers or unrelated sections.
+
+SERVICE LINE EXCLUSION (VERY IMPORTANT):
+- IGNORE all service-line or line-item data, including:
+  • Procedure / Revenue codes
+  • Units
+  • Charges
+  • Allowed / Paid amounts
+  • Line-level dates
+- Extract ONLY claim-level metadata.
+TABLE EXTRACTION BAN (CRITICAL):
+
+- DO NOT extract ANY tables.
+- DO NOT extract ANY tabular data, even if it appears to be a claim summary.
+- DO NOT extract rows or columns of financial amounts.
+- Claim-level extraction must be FIELD-BASED ONLY (label : value).
+- If information is presented in a table format, IGNORE IT COMPLETELY.
+
+GENERAL EXTRACTION RULES:
+- Extract ALL labeled fields associated with each Claim Number.
+- Do NOT assume a fixed schema.
+- Do NOT guess or infer missing values.
+- If a field is not clearly associated with a Claim Number, ignore it.
+- Copy text EXACTLY as it appears.
+- Single-line values only.
+
+NAME vs ID SEPARATION (MANDATORY):
+- Any value representing a person or entity name must contain ONLY name text.
+- Any numeric or alphanumeric identifier must be placed ONLY in ID-type fields.
+- If a single line contains both a name and an ID:
+  • Split them correctly
+  • Do NOT repeat IDs inside name fields.
+
+MULTIPLE CLAIM HANDLING:
+- Process each Claim Number independently.
+- Do NOT mix values across different claims.
+
+OUTPUT GENERATION (MANDATORY):
+- Output must be PIPE-separated.
+- FIRST row MUST be a dynamically generated header.
+- Header column names MUST be derived from the extracted fields themselves
+  (for example: Claim Number, Provider Name, Patient Name, Group ID, Check Number, etc.).
+- SECOND row onward MUST contain the extracted values for each Claim Number,
+  in the exact same column order as the header.
+- If a value does not exist for a column in a given claim, output "".
+- All rows MUST have the same number of columns.
+
+STRICT RULES:
+1. Claim Number MUST be present; otherwise do not output any rows.
+2. Header MUST appear exactly once (first row only).
+3. Do NOT include explanations, labels, or commentary.
+4. Return ONLY the pipe-separated output.
+
+"""
+# ======================================================================
+
+# ---------------------- PROCESS FILES ----------------------
+files = [
+    f for f in os.listdir(input_folder)
+    if f.lower().endswith(('.png', '.jpg', '.jpeg', '.tiff', '.tif', '.pdf'))
+]
+
+print(f"\nFound {len(files)} files\n")
+
+for file in files:
+    print(f"\nProcessing: {file}")
+    file_path = os.path.join(input_folder, file)
+
+    try:
+        pages = []
+
+        if file.lower().endswith(".pdf"):
+            pages = convert_from_path(file_path, dpi=300)
+        else:
+            img = Image.open(file_path)
+            if hasattr(img, "n_frames") and img.n_frames > 1:
+                for i in range(img.n_frames):
+                    img.seek(i)
+                    pages.append(img.copy())
+            else:
+                pages = [img]
+
+        print("Total pages detected:", len(pages))
+        pages = pages[:5]
+
+    except Exception as e:
+        print("Open error:", e)
+        continue
+
+
+    # ============== NEW: 3rd VLLM CALL (FIRST PAGE ONLY) ==============
+    df_check = pd.DataFrame(columns=["Check Date", "Check Number", "Check Amount"])
+
+    if pages:
+        print("Extracting CHECK details from FIRST PAGE only")
+        check_text = call_vllm(pages[0], CHECK_ONLY_PROMPT)
+        print("check_text",check_text)
+        df_tmp = extract_table_from_text(check_text)
+        print("df_tmp",df_tmp)
+        if not df_tmp.empty:
+            df_check = df_tmp.iloc[:1]
+    # =================================================================
+
+
+    all_pages = []
+    claim_pages = []
+
+    for i, page in enumerate(pages):
+        print(f"Page {i + 1}")
+
+        # ---------------- TABLE PROMPT ----------------
+        TABLE_PROMPT = f"""
+
+You are given an image.
+
+The image may contain ONE or MULTIPLE Claim Numbers.
+Each Claim Number has its OWN table.
+
+RULES:
+
+1. Claim Number is the ONLY anchor.
+2. Detect every Claim Number on the page.
+3. For each Claim Number:
+   - Extract the table that is visually aligned under it or clearly belongs to it.
+   - Extract ALL rows that contain meaningful data (text, numbers, amounts, or codes).
+   - Stop extracting the table **when a row appears that contains the Claim Total, Claim Sub-Totals, or any row showing the sum for that Claim Number**.
+4. NEVER mix rows from different Claim Numbers.
+
+CLAIM NUMBER VARIATIONS (MANDATORY DETECTION):
+
+- Claim Number may appear in different textual forms, including but not limited to:
+  • Claim Number
+  • Claim ID
+  • Claim No.
+  • Claim #
+  • Claim #Claim Type
+  • CLAIM#
+  • CLAIM NO
+  • CLM #
+  • CLM NO
+  • CLM NUMBER
+  • DMNBA CLAIM #
+  • DMNBA CLAIM NO
+  • CLAIMNUMBER
+  • CLAIM-NUMBER
+
+- All such variations MUST be treated as the SAME anchor.
+- Normalize all detected variations to a single field named: "Claim Number".
+- Use the detected Claim Number value consistently for table extraction and output.
+
+CLAIM NUMBER SOURCE PRIORITY (MANDATORY):
+
+- The Claim Number MUST be extracted ONLY from the column labeled:
+  "Claim #", "Claim #/Claim Type", or equivalent.
+- Claim Number values appear UNDER that column header.
+- Claim Number MUST NOT be inferred from row alignment or repetition.
+- If Claim Number appears as a column (not as a row header),
+  use ONLY the values in that column.
+
+ABSOLUTE EXCLUSIONS (NON-NEGOTIABLE):
+DO NOT extract:
+- Claim header tables (Bill ID, Claimant, Insured, Provider info)
+- Claim summary / payment summary tables
+- PPO Network explanation text
+- RC / WCEP explanation paragraphs
+- Addresses, phone numbers, footer text
+- Any non–service-line table or text
+- Account Number MUST NEVER be treated as a Claim Number.
+- Account #, Account No., Account Number are NOT valid Claim Number anchors.
+- If both Account Number and Claim Number are present,
+- ONLY use the value labeled as Claim # / Claim Type (or equivalent) as Claim Number.
+- Values under the column header "Account Number" MUST NEVER be used as Claim Number values.
+- The FIRST column of the table is NOT the Claim Number column unless it is explicitly labeled as such.
+- Stable repeating identifiers in the first column are NOT Claim Numbers.
+
+
+
+If the content is NOT a service-line row, IGNORE it completely.
+
+TABLE EXTRACTION:
+
+- Preserve the exact table structure:
+  - Column headers must appear **as the first row**.
+  - Column order and count must match the image exactly.
+  - Each table row must have the Claim Number repeated in its first column.
+  - Each value must appear under its correct header.
+- Include the Claim Total / Claim Sub-Totals row in the output.
+- Do NOT extract any rows below the total row.
+- If a cell is empty, output "".
+CRITICAL STOP CONDITIONS (MANDATORY — NON-NEGOTIABLE):
+
+You MUST STOP extracting rows for a Claim Number immediately when ANY of the following occur:
+
+1. A row contains any of these phrases (case-insensitive):
+   - "Totals for claim"
+   - "Claim Totals"
+   - "Claim Sub-Totals"
+   - "Totals for claim #"
+   - "Total for claim"
+
+   → Include THIS row as the FINAL row.
+   → DO NOT extract ANY rows after this.
+
+2. A row is visually empty or contains no meaningful data
+   (i.e., only separators, blanks, or missing values).
+
+   → DO NOT output empty rows.
+   → STOP extraction immediately.
+
+3. The next detected Claim Number (or Claim ID / Claim No / CLM NO) appears.
+
+   → NEVER continue rows past the current Claim Number.
+
+OUTPUT NORMALIZATION (MANDATORY):
+
+- Regardless of how Claim Number appears in the image
+  (e.g., Claim No., CLAIM#, CLM NO, DMNBA CLAIM #, CLAIMNUMBER, etc.),
+  the OUTPUT MUST ALWAYS use the exact header name:
+
+  "Claim Number"
+
+- DO NOT use any other variation in the output header.
+- DO NOT include prefixes like DMNBA, CLM, or CLAIM# in the header.
+- Only the Claim Number VALUE should appear in data rows.
+
+OUTPUT FORMAT:
+
+- First row: column headers.
+- Subsequent rows: each row of data, **Claim Number repeated in first column**.
+- Pipe-separated format ONLY: `col1 | col2 | col3 | ...`
+- If multiple Claim Numbers exist, provide separate tables for each.
+- No explanations, no extra text.
+
+EXAMPLE OUTPUT 1:
+
+Claim Number | Line No. | Provider | Date(s) Of Service From Thru | Amount Billed | Excluded Amount | Remark Code | Co-Pay | Deductible | Amount Allowed | Paid At % | Benefits Payable
+251841476-1 | 01 | SOUTHEASTERN EME | 06/16-06/16/2025 | 1,060.00 | 576.91 | 60 AD | 0.00 | 0.00 | 304.10 |80%| 243.28
+251841476-1 |  | |  |  |  |  | | 0.00 |178.99 |100% |178.99
+251841476-1 | Claim Sub-Totals | "" | "" | 1,060.00 | 576.91 | "" | 0.00 | 0.00 | 483.09 | "" | 422.27
+
+
+EXAMPLE OUTPUT 2:
+
+Claim Number | Line | Line Status | Reason | Remark | Date(s) Of Service From | To | Remit Revenue Code | Remit Service Code | Modifier OR Tooth | Remit Units | Amount Billed | TPL AMT | Refund Amount | Member Amount | Recoup Amount | Copay | Amount Paid
+25290E0080310 | 0 | "" | 23 | "" | 09/20/2025 | 09/20/2025 | "" | "" | "" | 0 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00
+25290E0080310 | 1 | "" | "" | "" | 09/20/2025 | 09/20/2025 | "" | 99349 | "" | 1 | $294.00 | $38.00 | $0.00 | $0.00 | $0.00 | $0.00 | $20.00
+25290E0080310 | Totals for claim #25290E0080310 | "" | "" | "" | "" | "" | "" | "" | "" | "" | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00
+
+Claim Number | Line | Line Status | Reason | Remark | Date(s) Of Service From | To | Remit Revenue Code | Remit Service Code | Modifier OR Tooth | Remit Units | Amount Billed | TPL AMT | Refund Amount | Member Amount | Recoup Amount | Copay | Amount Paid
+25290E0080308 | 0 | "" | 23 | "" | 09/20/2025 | 09/20/2025 | "" | "" | "" | 0 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00
+25290E0080308 | 1 | "" | "" | "" | 09/20/2025 | 09/20/2025 | "" | 99349 | "" | 1 | $294.00 | $38.00 | $0.00 | $0.00 | $0.00 | $0.00 | $20.00
+25290E0080308 | Totals for claim #25290E0080308 | "" | "" | "" | "" | "" | "" | "" | "" | "" | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00 | $0.00
+
+
+EXAMPLE OUTPUT 3:
+
+Claim Number | Date(s) of service | Description of Service | Amount Charged | Claim/Service Adj | Prov Adj Disc | Amount Allowed | Deduct/Coins/ Copay|Paid to Provider|Adj RaeasonCode| RMK Code | Patient Resp 
+582676099071/COB | 09/20/2025-09/20/2025| HC:992:13:25| $285.00 | -$266.66 | | | -81.44| | 23.3 | 0 | $18.44 
+582676099071/COB | 09/20/2025-09/20/2025| HC:992:13:25| $285.00 | -$266.66 | | | -81.44| | 23.3 | 0 | $18.44 
+582676099071/COB  | Subtotal | | $570.0 |-$270.0 |$0.00 | $84.00 | -$18.4| $16.4 | | | $28.55 
+ 
+EXAMPLE OUTPUT 4:        
+        
+Claim Number | Date of Service | Proc/Rev DRG Code | Mod | Description | Qty | Charged Amount | Allowed Amount | OIC | Coins | COB | Deductible | Co Pay | Amount Paid | Adj/Den
+234656842600 | 03/20/25-03/20/25 | 99309 |  | Subsequent nursing facility | 1 | 335.00 | 83.07 | 90.67 | 0.00 | 72.24 | 0.00 | 0.00 | 10.83 | PXN, R47, 23 
+234656842600 | Claim Total |  |  | || 335.00 | 83.07 | 90.67 | 0.00 | 72.24 | 0.00 | 0.00 | 10.83 | |      
+        
+        """
+
+
+        table_text = call_vllm(page, TABLE_PROMPT)
+        print('table_text',table_text)
+        df_table = extract_table_from_text(table_text)
+
+        if df_table.empty:
+            continue
+
+        # ---------------- PAGE FIELD PROMPT ----------------
+        PAGE_PROMPT = f"""
+        You are extracting FIXED, PAGE-LEVEL fields from an insurance Explanation of Benefits (EOB) page.
+        
+        IMPORTANT CONTEXT (MANDATORY):
+        - The page contains these extractable fields IN THIS EXACT ORDER:
+          1. Payer Name
+          2. Provider Name
+          3. Provider Tax ID
+          4. Provider NPI
+        - ALL fields ALWAYS appear within the TOP 25% (top 1/4th) of the page.
+        - Ignore all content outside the top 1/4th of the page.
+        
+        TASK:
+        Search ONLY the top 1/4th of the page and extract EXACTLY the following fields:
+        {PAGE_LEVEL_FIELDS_STR}
+        
+        FIELD DEFINITIONS (STRICT — DO NOT MIX VALUES):
+        
+        Payer Name:
+        - MUST be an INSURANCE COMPANY.
+        - MUST include the COMPLETE postal address immediately associated with the payer.
+        - Address MUST include ALL of the following:
+          • Street or PO Box
+          • City
+          • State
+          • ZIP code
+        - Combine payer name and full address into ONE continuous value.
+        - DO NOT extract provider, hospital, payee, or patient information here.
+        
+        Provider Name:
+        - MUST be a HOSPITAL, CLINIC, MEDICAL GROUP, or PAYEE.
+        - MUST include the COMPLETE postal address immediately associated with the provider.
+        - Address MUST include ALL of the following:
+          • Street or PO Box
+          • City
+          • State
+          • ZIP code
+        - Combine provider name and full address into ONE continuous value.
+        - DO NOT extract insurance or payer information here.
+        
+        Provider Tax ID:
+        - MUST belong to the SAME Provider as Provider Name.
+        - Extract the Tax ID (TIN / EIN) EXACTLY as written.
+        - Numeric or hyphenated format allowed (e.g., 12-3456789).
+        - DO NOT extract payer tax IDs or patient identifiers.
+        - If not present in the top 1/4th of the page, output "".
+        
+        Provider NPI:
+        - MUST belong to the SAME Provider as Provider Name.
+        - Extract the 10-digit National Provider Identifier EXACTLY as written.
+        - Numeric only (no spaces or letters).
+        - DO NOT extract payer NPIs.
+        - If not present in the top 1/4th of the page, output "".
+        
+        STRICT RULES (NON-NEGOTIABLE):
+        1. Extract ONLY the fields listed above.
+        2. Each field MUST have EXACTLY ONE value.
+        3. Payer Name and Provider Name MUST include their FULL address.
+        4. Provider Tax ID and Provider NPI MUST correspond to the SAME Provider.
+        5. NEVER mix payer and provider information.
+        6. NEVER guess, infer, or assume missing data.
+        7. Copy text EXACTLY as written on the page.
+        8. Preserve original line order, but output as a single PIPE-separated row.
+        9. If a field is not found in the top 1/4th of the page, output "" for that field.
+        
+        CRITICAL PIPE NORMALIZATION RULE (MANDATORY — VERY IMPORTANT):
+        - The value row MUST contain EXACTLY 4 fields.
+        - The value row MUST NOT start or end with a pipe (|).
+        - Even if a field is missing, you MUST explicitly write "" in that position.
+        - NEVER leave a field empty between pipes.
+        - Correct example:
+          ""|Aetna Better Health 123 Main St Dallas TX 75201|""|""
+        - INCORRECT examples:
+          |Aetna Better Health|""|""
+          ||Aetna Better Health||
+        
+        LINE NORMALIZATION RULE:
+        - Each field value MUST be written on a SINGLE LINE.
+        - If a value appears on multiple lines on the page:
+          • MERGE all lines into ONE line
+          • Separate parts using a single space
+        - NEVER insert line breaks inside a field value.
+        - Commas (,) inside values are ALLOWED and MUST be preserved.
+        
+        OUTPUT FORMAT (MANDATORY — STRICT):
+        - Output MUST be PIPE-separated using `|`.
+        - FIRST row: header with EXACT field names in the SAME order.
+        - SECOND row: corresponding values.
+        - Exactly ONE header row and ONE value row.
+        - NO extra rows, NO explanations, NO blank lines.
+        - Use "" for missing values.
+        - Return ONLY the PIPE-separated output.
+        
+        OUTPUT FORMAT EXAMPLE (MUST FOLLOW EXACTLY):
+        
+        Payer Name|Provider Name|Provider Tax ID|Provider NPI
+        ""|Aetna Better Health 123 Main St Dallas TX 75201|""|""
+        
+        """
+        page_text = call_vllm(page, PAGE_PROMPT)
+        print("page_text",page_text)
+        df_page = extract_table_from_text(page_text)
+        # ============== 4th VLLM CALL (CLAIM-BASED PER PAGE) ==============
+        claim_text = call_vllm(page, CLAIM_BASED_PROMPT)
+        print("claim_text", claim_text)
+
+        df_claim = extract_table_from_text(claim_text)
+        if not df_claim.empty:
+            # keep first occurrence of duplicate column names
+            df_claim = df_claim.loc[:, ~df_claim.columns.duplicated()]
+            #Remove columns where all rows are empty
+            df_claim = df_claim.loc[:, df_claim.apply(lambda col: col.str.strip().any())]
+
+        # REMOVE REPEATED HEADER ROWS
+        if not df_claim.empty and "Claim Number" in df_claim.columns:
+            df_claim = df_claim[df_claim["Claim Number"] != "Claim Number"]
+
+        
+        if df_claim.empty:
+            df_claim = pd.DataFrame([{
+                "Claim Number": "",
+                "Patient Name": "",
+                "Patient Account Number": "",
+                "Patient ID": "",
+                "Member/Subscriber/Insured Name": "",
+                "Member/Subscriber/Insured ID": ""
+            }])
+        # =================================================================
+
+
+        df_final = merge_page_fields(df_table, df_page)
+
+        # ========== NEW: MERGE CHECK VALUES INTO EVERY ROW ==========
+        if not df_check.empty:
+            for col in df_check.columns:
+                df_final[col] = df_check[col].iloc[0]
+        else:
+            df_final["Check Date"] = ""
+            df_final["Check Number"] = ""
+            df_final["Check Amount"] = ""
+        # ============================================================
+
+        df_final["PAGE_NO"] = i + 1
+        all_pages.append((i + 1, df_final))
+        claim_pages.append((i + 1, df_claim))
+    if all_pages and claim_pages:
+        # ================== SAVE FINAL EXCEL ==================
+        out_path = os.path.join(output_folder, f"{os.path.splitext(file)[0]}_FINAL.xlsx")
+        with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
+            for pno, df in all_pages:
+                df.to_excel(writer, sheet_name=f"PAGE_{pno}", index=False)
+        print("Saved:", out_path)
+    
+        # ================== SAVE CLAIM-BASED EXCEL ==================
+        claim_out_path = os.path.join(output_folder, f"{os.path.splitext(file)[0]}_CLAIM_BASED.xlsx")
+        with pd.ExcelWriter(claim_out_path, engine="openpyxl") as writer:
+            for pno, dfc in claim_pages:
+                dfc.to_excel(writer, sheet_name=f"PAGE_{pno}", index=False)
+        print("Saved:", claim_out_path)
+   
+        # ================== CREATE THIRD MERGED EXCEL ==================
+        merged_pages = []
+        
+        for ((pno_final, df_final), (pno_claim, df_claim)) in zip(all_pages, claim_pages):
+            df_merged = df_final.copy()
+        
+            # Merge claim data row-wise
+            if "Claim Number" in df_claim.columns and not df_claim.empty:
+                for idx, row in df_merged.iterrows():
+                    claim_number = row.get("Claim Number", "")
+                    if claim_number and claim_number in df_claim["Claim Number"].values:
+                        matched_claim = df_claim[df_claim["Claim Number"] == claim_number].iloc[0]
+                        for col in df_claim.columns:
+                            df_merged.at[idx, col] = matched_claim.get(col, "")
+                    else:
+                        for col in df_claim.columns:
+                            df_merged.at[idx, col] = ""
+            else:
+                for col in df_claim.columns:
+                    df_merged[col] = ""
+        
+            merged_pages.append((f"PAGE_{pno_final}", df_merged))
+
+        # ================== WRITE MERGED EXCEL (PAGE-WISE CLAIM FIRST) ==================
+        merged_out_path = os.path.join(
+            output_folder,
+            f"{os.path.splitext(file)[0]}_MERGED.xlsx"
+        )
+        
+        with pd.ExcelWriter(merged_out_path, engine="openpyxl") as writer:
+            for (sheet_name, df), (_, df_claim) in zip(merged_pages, claim_pages):
+        
+                # Page-wise claim headers ONLY
+                page_claim_cols = list(df_claim.columns)
+        
+                # Ensure page-wise claim columns exist
+                for col in page_claim_cols:
+                    if col not in df.columns:
+                        df[col] = ""
+        
+                # Excel-1 columns (service + page + check)
+                service_cols = [c for c in df.columns if c not in page_claim_cols]
+        
+                # FINAL ORDER (PAGE-WISE)
+                df = df[page_claim_cols + service_cols]
+        
+                # Write sheet
+                df.to_excel(writer, sheet_name=sheet_name, index=False)
+        
+        print("Saved merged Excel (PAGE-WISE headers only):", merged_out_path)
+
